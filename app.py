@@ -1055,6 +1055,52 @@ def ensure_db():
             cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP")
             cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS reviewed_by INT REFERENCES users(id) ON DELETE SET NULL")
             cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS gold BOOLEAN DEFAULT FALSE")
+            # Training Data Lab v2 keeps machine suggestions separate from human truth labels.
+            cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS suggested_verdict TEXT")
+            cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS suggested_score INT DEFAULT 0")
+            cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS suggested_category TEXT")
+            cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS evidence_level TEXT DEFAULT 'unverified'")
+            cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS label_source TEXT DEFAULT 'unreviewed'")
+            cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS review_confidence INT DEFAULT 0")
+
+            # Quarantine any pre-v2 approvals because the old workflow could approve the analyst's
+            # own suggestion as ground truth. Preserve the suggestion, but require a fresh human review.
+            cur.execute(
+                """
+                UPDATE training_examples
+                SET suggested_verdict = COALESCE(suggested_verdict, NULLIF(label_verdict, 'unreviewed')),
+                    suggested_score = CASE WHEN COALESCE(suggested_score, 0) = 0 THEN COALESCE(label_score, 0) ELSE suggested_score END,
+                    suggested_category = COALESCE(suggested_category, NULLIF(label_category, 'unreviewed')),
+                    label_verdict = 'unreviewed',
+                    label_score = 0,
+                    label_category = 'unreviewed',
+                    label_source = 'legacy_quarantined',
+                    review_confidence = 0,
+                    gold = FALSE,
+                    status = 'candidate',
+                    target_json = NULL,
+                    updated_at = NOW()
+                WHERE status IN ('approved','gold')
+                  AND COALESCE(label_source, 'unreviewed') NOT IN ('human_review')
+                """
+            )
+            # Existing unreviewed candidates also move their old auto-label into suggestion fields.
+            cur.execute(
+                """
+                UPDATE training_examples
+                SET suggested_verdict = COALESCE(suggested_verdict, NULLIF(label_verdict, 'unreviewed')),
+                    suggested_score = CASE WHEN COALESCE(suggested_score, 0) = 0 THEN COALESCE(label_score, 0) ELSE suggested_score END,
+                    suggested_category = COALESCE(suggested_category, NULLIF(label_category, 'unreviewed')),
+                    label_verdict = 'unreviewed',
+                    label_score = 0,
+                    label_category = 'unreviewed',
+                    label_source = CASE WHEN COALESCE(label_source, 'unreviewed') = 'human_review' THEN label_source ELSE 'unreviewed' END,
+                    target_json = CASE WHEN COALESCE(label_source, 'unreviewed') = 'human_review' THEN target_json ELSE NULL END,
+                    updated_at = NOW()
+                WHERE status = 'candidate'
+                  AND COALESCE(label_source, 'unreviewed') <> 'human_review'
+                """
+            )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_intelligence_events_status ON intelligence_events(status)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_intelligence_events_normalized_url ON intelligence_events(normalized_url)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_intelligence_events_domain ON intelligence_events(domain)")
@@ -1069,6 +1115,8 @@ def ensure_db():
             cur.execute("CREATE INDEX IF NOT EXISTS idx_training_examples_label ON training_examples(label_verdict)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_training_examples_source ON training_examples(source_type, source_id)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_training_examples_gold ON training_examples(gold)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_training_examples_split ON training_examples(split)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_training_examples_label_source ON training_examples(label_source)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_lida_eval_cases_expected ON lida_eval_cases(expected_verdict)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_lida_eval_runs_created ON lida_eval_runs(created_at)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_lida_eval_results_run ON lida_eval_results(run_id)")
@@ -3860,8 +3908,13 @@ def admin_feedback_page():
 
 
 # ============================================================
-# Lida training data quality lab
+# Lida training data quality lab v2
 # ============================================================
+
+TRAINING_VERDICTS = {"safe", "unknown", "suspicious", "dangerous"}
+TRAINING_EVIDENCE_LEVELS = {"unverified", "behavior_only", "reported", "corroborated", "verified"}
+TRAINING_SPLITS = {"train", "eval"}
+
 
 def safe_json_loads(value, default=None):
     """Small defensive JSON parser for old rows where JSON may be NULL/broken."""
@@ -3877,13 +3930,29 @@ def safe_json_loads(value, default=None):
         return default
 
 
-def build_training_target(verdict, score, category, summary, evidence, indicators):
-    """Create a clean supervised-fine-tuning target for future Lida model training."""
+def clamp_int(value, minimum=0, maximum=100, default=0):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = int(default)
+    return max(minimum, min(maximum, number))
+
+
+def clean_training_category(value):
+    value = re.sub(r"[^a-zA-Z0-9_\- ]+", "", (value or "").strip().lower())
+    value = re.sub(r"\s+", "_", value).strip("_")
+    return (value[:80] or "general")
+
+
+def build_training_target(verdict, score, category, summary, evidence, indicators, evidence_level="unverified", confidence=0):
+    """Build the structured target used only after a human has supplied the truth label."""
     return {
         "verdict": verdict or "unknown",
-        "score": int(score or 0),
+        "score": clamp_int(score),
+        "confidence": clamp_int(confidence),
+        "evidence_level": evidence_level if evidence_level in TRAINING_EVIDENCE_LEVELS else "unverified",
         "category": category or "general",
-        "summary": summary or "No summary available.",
+        "summary": summary or "Evidence-backed LidaShield analysis.",
         "evidence": evidence if isinstance(evidence, list) else [],
         "indicators": indicators if isinstance(indicators, dict) else {},
         "action": "Do not enter passwords, OTPs, card details, or payments unless independently verified."
@@ -3891,16 +3960,15 @@ def build_training_target(verdict, score, category, summary, evidence, indicator
 
 
 def sft_jsonl_record(example):
+    """Export one HUMAN-REVIEWED training example in the model's chat format."""
     indicators = safe_json_loads(example.get("extracted_indicators"), {})
     evidence = safe_json_loads(example.get("evidence_json"), [])
     target = safe_json_loads(example.get("target_json"), {})
     system = (
         "You are Lida, LidaShield's scam-intelligence AI analyst. "
-        "Analyze WhatsApp, SMS, email, URL, phone-number, and scam evidence. "
-        "Use LidaShield database evidence first, relationships second, confidence third, "
-        "and wording signals only as supporting evidence. "
-        "Never claim a link is safe just because it is unknown. "
-        "Separate verified danger from unverified high-risk intelligence."
+        "Use verified LidaShield evidence first, corroborated relationships second, and wording signals only as supporting evidence. "
+        "Unknown is not safe. Do not invent database matches, sources, relationships, or certainty. "
+        "Return evidence-backed analysis and preserve the distinction between safe, unknown, suspicious, and dangerous."
     )
     user_prompt = {
         "input_type": example.get("input_type") or "message",
@@ -3910,11 +3978,13 @@ def sft_jsonl_record(example):
     }
     assistant_target = {
         "verdict": target.get("verdict") or example.get("label_verdict") or "unknown",
-        "score": int(target.get("score") or example.get("label_score") or 0),
+        "score": clamp_int(target.get("score", example.get("label_score", 0))),
+        "confidence": clamp_int(target.get("confidence", example.get("review_confidence", 0))),
+        "evidence_level": target.get("evidence_level") or example.get("evidence_level") or "unverified",
         "category": target.get("category") or example.get("label_category") or "general",
         "summary": target.get("summary") or "Evidence-backed LidaShield analysis.",
         "evidence": target.get("evidence") or evidence,
-        "recommended_action": target.get("action") or "Treat risky links with caution and verify through official channels."
+        "recommended_action": target.get("action") or "Verify risky requests through an official channel before acting."
     }
     return {
         "messages": [
@@ -3925,13 +3995,33 @@ def sft_jsonl_record(example):
     }
 
 
+def candidate_jsonl_record(example):
+    """Raw review export. Deliberately has no assistant target, so candidates cannot be mistaken for truth."""
+    return {
+        "id": example.get("id"),
+        "source_type": example.get("source_type"),
+        "source_id": example.get("source_id"),
+        "input_type": example.get("input_type") or "message",
+        "input_text": example.get("input_text") or "",
+        "suggestion": {
+            "verdict": example.get("suggested_verdict") or "unknown",
+            "score": clamp_int(example.get("suggested_score")),
+            "category": example.get("suggested_category") or "general",
+        },
+        "indicators": safe_json_loads(example.get("extracted_indicators"), {}),
+        "evidence": safe_json_loads(example.get("evidence_json"), []),
+        "status": example.get("status") or "candidate",
+        "note": "Machine suggestion only. Human review required before this can enter training or evaluation."
+    }
+
+
 def eval_jsonl_record(row):
     return {
         "input_type": row.get("input_type") or "message",
         "input_text": row.get("input_text") or "",
         "expected": {
             "verdict": row.get("expected_verdict") or "unknown",
-            "score": int(row.get("expected_score") or 0),
+            "score": clamp_int(row.get("expected_score")),
             "category": row.get("expected_category") or "general",
         },
         "evidence": safe_json_loads(row.get("evidence_json"), []),
@@ -3939,42 +4029,53 @@ def eval_jsonl_record(row):
     }
 
 
-def upsert_training_example(cur, source_type, source_id, input_type, input_text, label_verdict, label_score, label_category, indicators=None, evidence=None, summary=None, status="candidate"):
+def upsert_training_candidate(cur, source_type, source_id, input_type, input_text, suggested_verdict="unknown", suggested_score=0,
+                              suggested_category="general", indicators=None, evidence=None, summary=None):
+    """Store raw material without converting an automated analyst verdict into ground truth."""
     indicators = indicators if isinstance(indicators, dict) else safe_json_loads(indicators, {})
     evidence = evidence if isinstance(evidence, list) else safe_json_loads(evidence, [])
-    target = build_training_target(label_verdict, label_score, label_category, summary, evidence, indicators)
+    suggested_verdict = suggested_verdict if suggested_verdict in TRAINING_VERDICTS else "unknown"
+    suggested_score = clamp_int(suggested_score)
+    suggested_category = clean_training_category(suggested_category)
+    evidence_payload = list(evidence)
+    if summary:
+        evidence_payload.append({"type": "source_summary", "confidence": min(50, suggested_score), "detail": str(summary)[:1000]})
+
     cur.execute(
         """
         INSERT INTO training_examples
-        (source_type, source_id, input_type, input_text, label_verdict, label_score, label_category,
-         extracted_indicators, evidence_json, target_json, status, updated_at)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+        (source_type, source_id, input_type, input_text,
+         label_verdict, label_score, label_category,
+         suggested_verdict, suggested_score, suggested_category,
+         extracted_indicators, evidence_json, target_json, split, status, label_source, updated_at)
+        VALUES (%s,%s,%s,%s,
+                'unreviewed',0,'unreviewed',
+                %s,%s,%s,
+                %s,%s,NULL,'train','candidate','unreviewed',NOW())
         ON CONFLICT (source_type, source_id) DO UPDATE SET
             input_text = EXCLUDED.input_text,
-            label_verdict = EXCLUDED.label_verdict,
-            label_score = EXCLUDED.label_score,
-            label_category = EXCLUDED.label_category,
+            input_type = EXCLUDED.input_type,
+            suggested_verdict = EXCLUDED.suggested_verdict,
+            suggested_score = EXCLUDED.suggested_score,
+            suggested_category = EXCLUDED.suggested_category,
             extracted_indicators = EXCLUDED.extracted_indicators,
             evidence_json = EXCLUDED.evidence_json,
-            target_json = EXCLUDED.target_json,
-            status = CASE
-                WHEN training_examples.status IN ('approved','gold','rejected') THEN training_examples.status
-                ELSE EXCLUDED.status
-            END,
             updated_at = NOW()
         """,
         (
-            source_type, source_id, input_type, input_text, label_verdict, int(label_score or 0), label_category,
-            json.dumps(indicators), json.dumps(evidence), json.dumps(target), status
+            source_type, source_id, input_type, input_text,
+            suggested_verdict, suggested_score, suggested_category,
+            json.dumps(indicators, ensure_ascii=False), json.dumps(evidence_payload, ensure_ascii=False)
         )
     )
 
 
 def rebuild_training_candidates(limit=500):
-    """Convert observations, reports, and feedback into trainable candidate rows."""
-    added = 0
+    """Collect evidence into a review queue. Nothing produced here is a truth label."""
+    seen = 0
     with get_db() as conn:
         with conn.cursor() as cur:
+            # 1) Analyst observations: useful as raw inputs + machine suggestions only.
             cur.execute(
                 """
                 SELECT id, input_type, input_text, verdict, score, extracted_indicators, evidence_json, analyst_summary
@@ -3988,16 +4089,17 @@ def rebuild_training_candidates(limit=500):
                 input_text = (row.get("input_text") or "").strip()
                 if not input_text:
                     continue
-                score = int(row.get("score") or 0)
-                verdict = row.get("verdict") or "unknown"
-                category = "verified_or_high_risk" if score >= 65 else "unknown_or_low_signal"
-                upsert_training_example(
+                score = clamp_int(row.get("score"))
+                verdict = row.get("verdict") if row.get("verdict") in TRAINING_VERDICTS else "unknown"
+                category = "analyst_high_signal" if score >= 65 else "analyst_low_or_unknown_signal"
+                upsert_training_candidate(
                     cur, "analyst_observation", row.get("id"), row.get("input_type") or "message",
                     input_text, verdict, score, category, row.get("extracted_indicators"),
-                    row.get("evidence_json"), row.get("analyst_summary"), "candidate"
+                    row.get("evidence_json"), row.get("analyst_summary")
                 )
-                added += 1
+                seen += 1
 
+            # 2) Community reports: reports are leads, never ground truth.
             cur.execute(
                 """
                 SELECT id, url, message, category, triage_score, triage_status, triage_reasons
@@ -4013,25 +4115,29 @@ def rebuild_training_candidates(limit=500):
                 input_text = msg or url
                 if not input_text:
                     continue
-                score = int(row.get("triage_score") or 0)
-                status = row.get("triage_status") or "watchlist"
-                verdict = "suspicious" if score >= 65 else "unknown"
-                evidence = []
+                score = clamp_int(row.get("triage_score"))
+                suggested = "suspicious" if score >= 65 else "unknown"
                 reasons = safe_json_loads(row.get("triage_reasons"), [])
-                for reason in reasons:
-                    evidence.append({"type":"triage_signal", "confidence":score, "detail":str(reason)})
-                indicators = {"urls": [url] if url else [], "domains": [domain_from_url(url)] if url else [], "phones": [], "emails": []}
-                upsert_training_example(
-                    cur, "scam_report", row.get("id"), row.get("category") or "url", input_text,
-                    verdict, score, status, indicators, evidence,
-                    "Community report converted into Lida training candidate.", "candidate"
+                evidence = [{"type": "community_report_signal", "confidence": min(score, 60), "detail": str(reason)} for reason in reasons[:10]]
+                indicators = {
+                    "urls": [url] if url else [],
+                    "domains": [domain_from_url(url)] if url and domain_from_url(url) else [],
+                    "phones": [],
+                    "emails": []
+                }
+                upsert_training_candidate(
+                    cur, "scam_report", row.get("id"), row.get("category") or "report", input_text,
+                    suggested, score, row.get("triage_status") or "community_report", indicators, evidence,
+                    "Community report lead. Human verification required."
                 )
-                added += 1
+                seen += 1
 
+            # 3) Only correction feedback belongs in the model review queue. Generic feedback/bugs do not.
             cur.execute(
                 """
-                SELECT id, request_type, email, subject, url, message
+                SELECT id, request_type, subject, url, message
                 FROM feedback_requests
+                WHERE request_type IN ('wrong_flag','missed_scam')
                 ORDER BY id DESC
                 LIMIT %s
                 """,
@@ -4042,40 +4148,82 @@ def rebuild_training_candidates(limit=500):
                 if not msg:
                     continue
                 request_type = row.get("request_type") or "feedback"
-                url = row.get("url") or ""
-                input_text = f"Feedback type: {request_type}\nURL: {url}\nSubject: {row.get('subject') or ''}\nMessage: {msg}".strip()
-                verdict = "needs_human_review" if request_type in ("wrong_flag", "missed_scam", "bug") else "feedback"
-                indicators = {"urls": [url] if url else [], "domains": [domain_from_url(url)] if url else [], "phones": [], "emails": []}
-                evidence = [{"type":"user_feedback", "confidence":30, "detail":f"User submitted {request_type} feedback."}]
-                upsert_training_example(
-                    cur, "feedback_request", row.get("id"), "feedback", input_text, verdict, 30,
+                url = (row.get("url") or "").strip()
+                input_text = f"URL: {url}\nSubject: {row.get('subject') or ''}\nMessage: {msg}".strip()
+                indicators = {
+                    "urls": [url] if url else [],
+                    "domains": [domain_from_url(url)] if url and domain_from_url(url) else [],
+                    "phones": [],
+                    "emails": []
+                }
+                suggestion = "safe" if request_type == "wrong_flag" else "suspicious"
+                evidence = [{"type": "correction_request", "confidence": 20, "detail": f"User submitted {request_type}; this is not verified evidence."}]
+                upsert_training_candidate(
+                    cur, "feedback_request", row.get("id"), "feedback", input_text, suggestion, 20,
                     request_type, indicators, evidence,
-                    "Feedback should be used for human review and future model correction.", "candidate"
+                    "Correction request. Human investigation required before any label is accepted."
                 )
-                added += 1
-    return added
+                seen += 1
+    return seen
 
 
 def training_readiness_summary():
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples")
-            total = int(cur.fetchone().get("count") or 0)
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status IN ('approved','gold')")
-            approved = int(cur.fetchone().get("count") or 0)
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status = 'gold' OR gold = TRUE")
-            gold = int(cur.fetchone().get("count") or 0)
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status = 'rejected'")
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status='candidate'")
+            candidates = int(cur.fetchone().get("count") or 0)
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND status IN ('approved','gold')")
+            train_count = int(cur.fetchone().get("count") or 0)
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND (status='gold' OR gold=TRUE)")
+            gold_train = int(cur.fetchone().get("count") or 0)
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='eval' AND (status='gold' OR gold=TRUE)")
+            gold_eval = int(cur.fetchone().get("count") or 0)
+            cur.execute("SELECT COUNT(DISTINCT label_verdict) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND status IN ('approved','gold') AND label_verdict IN ('safe','unknown','suspicious','dangerous')")
+            class_coverage = int(cur.fetchone().get("count") or 0)
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status='rejected'")
             rejected = int(cur.fetchone().get("count") or 0)
             cur.execute("SELECT COUNT(*) AS count FROM lida_eval_cases")
-            eval_count = int(cur.fetchone().get("count") or 0)
+            eval_cases = int(cur.fetchone().get("count") or 0)
+
     score = 0
-    score += min(40, approved // 5)
-    score += min(25, gold * 2)
-    score += min(20, eval_count * 2)
-    score += 15 if rejected > 0 else 0
+    score += min(45, round((train_count / 100) * 45))
+    score += min(20, round((gold_train / 25) * 20))
+    score += min(20, round((gold_eval / 20) * 20))
+    score += min(15, round((class_coverage / 4) * 15))
     score = min(score, 100)
-    return {"total": total, "approved": approved, "gold": gold, "rejected": rejected, "eval_cases": eval_count, "readiness_score": score}
+    return {
+        "candidates": candidates,
+        "human_train": train_count,
+        "gold_train": gold_train,
+        "gold_eval": gold_eval,
+        "class_coverage": f"{class_coverage}/4",
+        "eval_cases": eval_cases,
+        "rejected": rejected,
+        "readiness_score": score,
+        "v2_ready": bool(train_count >= 100 and gold_eval >= 20 and class_coverage == 4)
+    }
+
+
+def validate_training_review(verdict, score, evidence_level, split, confidence, action):
+    if action not in {"approve", "gold", "reject", "candidate"}:
+        return "Invalid review action."
+    if action in {"reject", "candidate"}:
+        return None
+    if verdict not in TRAINING_VERDICTS:
+        return "Choose a valid truth verdict."
+    if evidence_level not in TRAINING_EVIDENCE_LEVELS:
+        return "Choose a valid evidence level."
+    if split not in TRAINING_SPLITS:
+        return "Choose train or eval split."
+    if not (0 <= score <= 100 and 0 <= confidence <= 100):
+        return "Score and confidence must be between 0 and 100."
+    if verdict in {"safe", "dangerous"} and evidence_level not in {"corroborated", "verified"}:
+        return "Safe and dangerous gold-truth labels require corroborated or verified evidence."
+    if split == "eval" and action != "gold":
+        return "Evaluation cases must be marked Gold so the holdout set stays high quality."
+    if action == "gold" and confidence < 80:
+        return "Gold examples require at least 80% human review confidence."
+    return None
 
 
 @app.route("/admin/training-data")
@@ -4084,16 +4232,16 @@ def admin_training_data_page():
     if admin_error:
         return admin_error
 
-    counts = []
-    latest = []
-    readiness = {}
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, label_verdict, COUNT(*) AS count FROM training_examples GROUP BY status, label_verdict ORDER BY status, count DESC")
+            cur.execute("SELECT status, COALESCE(NULLIF(label_verdict,'unreviewed'), suggested_verdict, 'unreviewed') AS verdict, COUNT(*) AS count FROM training_examples GROUP BY status, COALESCE(NULLIF(label_verdict,'unreviewed'), suggested_verdict, 'unreviewed') ORDER BY status, count DESC")
             counts = cur.fetchall()
             cur.execute(
                 """
-                SELECT id, source_type, source_id, input_type, label_verdict, label_score, label_category, input_text, status, gold, created_at
+                SELECT id, source_type, source_id, input_type, input_text, status, gold, split,
+                       label_verdict, label_score, label_category, label_source, evidence_level, review_confidence,
+                       suggested_verdict, suggested_score, suggested_category,
+                       extracted_indicators, evidence_json, review_notes, created_at
                 FROM training_examples
                 ORDER BY CASE status WHEN 'candidate' THEN 0 WHEN 'approved' THEN 1 WHEN 'gold' THEN 2 WHEN 'rejected' THEN 3 ELSE 4 END, id DESC
                 LIMIT 60
@@ -4106,7 +4254,7 @@ def admin_training_data_page():
         return html.escape(str(x if x is not None else ""))
 
     count_html = "".join(
-        f"<div class='stat'><b>{e2(c.get('count'))}</b><span>{e2(c.get('status'))} / {e2(c.get('label_verdict'))}</span></div>"
+        f"<div class='stat'><b>{e2(c.get('count'))}</b><span>{e2(c.get('status'))} / {e2(c.get('verdict'))}</span></div>"
         for c in counts
     ) or "<p>No training examples yet. Click Build training candidates.</p>"
 
@@ -4114,59 +4262,133 @@ def admin_training_data_page():
         f"<div class='stat'><b>{e2(v)}</b><span>{e2(k.replace('_',' '))}</span></div>" for k, v in readiness.items()
     )
 
-    def action_buttons(row):
-        rid = e2(row.get('id'))
+    def review_card(row):
+        rid = e2(row.get("id"))
+        suggestion = f"{e2(row.get('suggested_verdict') or 'unknown')} · {e2(row.get('suggested_score') or 0)}/100 · {e2(row.get('suggested_category') or 'general')}"
+        current = f"{e2(row.get('label_verdict') or 'unreviewed')} · {e2(row.get('label_score') or 0)}/100 · {e2(row.get('label_source') or 'unreviewed')}"
+        evidence = safe_json_loads(row.get("evidence_json"), [])
+        evidence_preview = "\n".join(f"- {item.get('detail') or item.get('type') or item}" for item in evidence[:5]) or "No evidence attached."
+        verdict_options = "".join(
+            f"<option value='{v}' {'selected' if row.get('label_verdict') == v else ''}>{v}</option>"
+            for v in ("unknown", "safe", "suspicious", "dangerous")
+        )
+        evidence_options = "".join(
+            f"<option value='{v}' {'selected' if row.get('evidence_level') == v else ''}>{v}</option>"
+            for v in ("unverified", "behavior_only", "reported", "corroborated", "verified")
+        )
+        split_options = "".join(
+            f"<option value='{v}' {'selected' if row.get('split') == v else ''}>{v}</option>"
+            for v in ("train", "eval")
+        )
         return f"""
-        <div class='actions'>
-          <form method='post' action='/admin/api/training/{rid}/approve'><button>Approve</button></form>
-          <form method='post' action='/admin/api/training/{rid}/gold'><button class='goldbtn'>Gold</button></form>
-          <form method='post' action='/admin/api/training/{rid}/reject'><button class='dangerbtn'>Reject</button></form>
-          <form method='post' action='/admin/api/training/{rid}/candidate'><button>Back to candidate</button></form>
+        <div class='item'>
+          <div><b>#{rid} · {e2(row.get('status'))}</b></div>
+          <div class='muted'>{e2(row.get('source_type'))} #{e2(row.get('source_id'))} · {e2(row.get('input_type'))} · {e2(row.get('created_at'))}</div>
+          <div class='mini'><b>Machine suggestion:</b> {suggestion}<br><b>Human truth:</b> {current}</div>
+          <pre>{e2((row.get('input_text') or '')[:1200])}</pre>
+          <details><summary>Evidence preview</summary><pre>{e2(evidence_preview)}</pre></details>
+          <form method='post' action='/admin/api/training/{rid}/review' class='reviewform'>
+            <label>Truth verdict<select name='verdict'>{verdict_options}</select></label>
+            <label>Truth score<input name='score' type='number' min='0' max='100' value='{e2(row.get('label_score') or row.get('suggested_score') or 0)}'></label>
+            <label>Category<input name='category' maxlength='80' value='{e2(row.get('label_category') if row.get('label_verdict') in TRAINING_VERDICTS else row.get('suggested_category') or 'general')}'></label>
+            <label>Evidence level<select name='evidence_level'>{evidence_options}</select></label>
+            <label>Review confidence<input name='confidence' type='number' min='0' max='100' value='{e2(row.get('review_confidence') or 80)}'></label>
+            <label>Split<select name='split'>{split_options}</select></label>
+            <label class='wide'>Review notes<input name='notes' maxlength='500' value='{e2(row.get('review_notes') or '')}' placeholder='Why is this label correct?'></label>
+            <div class='actions wide'>
+              <button name='action' value='approve'>Save + Approve</button>
+              <button class='goldbtn' name='action' value='gold'>Save as Gold</button>
+              <button class='dangerbtn' name='action' value='reject'>Reject</button>
+              <button name='action' value='candidate'>Keep Candidate</button>
+            </div>
+          </form>
         </div>
         """
 
-    latest_html = "".join(
-        f"<div class='item'><div><b>#{e2(r.get('id'))} · {e2(r.get('status'))} · {e2(r.get('label_verdict'))} · {e2(r.get('label_score'))}/100</b></div>"
-        f"<div class='muted'>{e2(r.get('source_type'))} #{e2(r.get('source_id'))} · {e2(r.get('input_type'))} · {e2(r.get('label_category'))} · {e2(r.get('created_at'))}</div>"
-        f"<pre>{e2((r.get('input_text') or '')[:800])}</pre>{action_buttons(r)}</div>"
-        for r in latest
-    ) or "<p>No training candidates yet.</p>"
+    latest_html = "".join(review_card(r) for r in latest) or "<p>No training candidates yet.</p>"
 
     return f"""
 <!doctype html><html><head><title>Lida Training Data Quality Lab</title><meta name='viewport' content='width=device-width,initial-scale=1'>
 <style>
-body{{margin:0;background:#070912;color:#f8f4ec;font-family:Inter,Arial,sans-serif;font-size:18px}}.wrap{{max-width:1720px;margin:0 auto;padding:56px 64px}}h1{{font-size:58px;margin:0 0 12px}}h2{{font-size:34px}}.top{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start}}a,.gold{{color:#ffd34d}}.btn{{display:inline-block;border:1px solid #3a3f50;border-radius:22px;padding:18px 26px;text-decoration:none;color:#fff;background:#151a28;font-weight:900;margin:6px}}button{{border:1px solid #3a3f50;border-radius:16px;padding:12px 18px;background:#151a28;color:#fff;font-weight:900;cursor:pointer}}.goldbtn{{background:#f8b633!important;color:#070912!important;border-color:#f8b633!important}}.dangerbtn{{background:#3b1220!important;color:#ff9db2!important;border-color:#743146!important}}.card{{background:#101625;border:1px solid #283248;border-radius:28px;padding:34px;margin:28px 0}}.note{{background:#211b10;border:1px solid #8a650e;border-radius:24px;padding:24px;margin:28px 0;color:#ffe895}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px}}.stat,.item{{background:#1a2130;border:1px solid #30394c;border-radius:22px;padding:22px;margin:16px 0}}.stat b{{display:block;font-size:44px}}.stat span,.muted{{color:#aecaef}}pre{{white-space:pre-wrap;font-family:ui-monospace,monospace;background:#0b0f19;border:1px solid #2b3346;border-radius:16px;padding:16px;color:#e8f0ff}}.actions{{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}}
-</style></head><body><div class='wrap'><div class='top'><div><h1>Lida Training Data Quality Lab</h1><div class='muted'>This is where Lida becomes trainable. Candidate data is not enough. We approve, reject, and mark gold examples before fine-tuning.</div></div><div><a class='btn' href='/dashboard'>Dashboard</a><a class='btn' href='/admin/reports'>Intelligence</a><a class='btn' href='/admin/feedback'>Feedback</a><a class='btn' href='/admin/lida-brain'>Lida Brain</a></div></div>
-<div class='note'><b>New rule:</b> Lida trains only on approved or gold examples. Candidate rows are raw material. Rejected rows become anti-examples and quality control.</div>
-<div class='card'><h2>Actions</h2><form method='post' action='/admin/api/training/build' style='display:inline'><button class='goldbtn' type='submit'>Build training candidates</button></form><form method='post' action='/admin/api/training/build-eval' style='display:inline'><button type='submit'>Build evaluation set</button></form><a class='btn' href='/admin/api/training/export-jsonl'>Download approved SFT JSONL</a><a class='btn' href='/admin/api/training/export-jsonl?status=candidate'>Download candidates JSONL</a><a class='btn' href='/admin/api/training/eval-jsonl'>Download eval JSONL</a><a class='btn' href='/admin/api/training/summary'>Summary JSON</a></div>
+body{{margin:0;background:#070912;color:#f8f4ec;font-family:Inter,Arial,sans-serif;font-size:18px}}.wrap{{max-width:1720px;margin:0 auto;padding:56px 64px}}h1{{font-size:58px;margin:0 0 12px}}h2{{font-size:34px}}.top{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start}}a,.gold{{color:#ffd34d}}.btn{{display:inline-block;border:1px solid #3a3f50;border-radius:22px;padding:18px 26px;text-decoration:none;color:#fff;background:#151a28;font-weight:900;margin:6px}}button{{border:1px solid #3a3f50;border-radius:16px;padding:12px 18px;background:#151a28;color:#fff;font-weight:900;cursor:pointer}}.goldbtn{{background:#f8b633!important;color:#070912!important;border-color:#f8b633!important}}.dangerbtn{{background:#3b1220!important;color:#ff9db2!important;border-color:#743146!important}}.card{{background:#101625;border:1px solid #283248;border-radius:28px;padding:34px;margin:28px 0}}.note{{background:#211b10;border:1px solid #8a650e;border-radius:24px;padding:24px;margin:28px 0;color:#ffe895}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px}}.stat,.item{{background:#1a2130;border:1px solid #30394c;border-radius:22px;padding:22px;margin:16px 0}}.stat b{{display:block;font-size:44px}}.stat span,.muted{{color:#aecaef}}pre{{white-space:pre-wrap;font-family:ui-monospace,monospace;background:#0b0f19;border:1px solid #2b3346;border-radius:16px;padding:16px;color:#e8f0ff}}.actions{{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}}.mini{{margin-top:12px;color:#d9e5ff}}details{{margin-top:12px}}.reviewform{{display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:12px;margin-top:18px}}label{{font-size:14px;color:#aecaef}}input,select{{width:100%;box-sizing:border-box;margin-top:6px;padding:11px 12px;border-radius:12px;border:1px solid #3a3f50;background:#0b0f19;color:#fff}}.wide{{grid-column:1/-1}}@media(max-width:850px){{.wrap{{padding:28px 18px}}.reviewform{{grid-template-columns:1fr}}.wide{{grid-column:1}}}}
+</style></head><body><div class='wrap'><div class='top'><div><h1>Lida Training Data Quality Lab v2</h1><div class='muted'>Machine output is only a suggestion. A human truth label is required before any example can train or evaluate Lida.</div></div><div><a class='btn' href='/dashboard'>Dashboard</a><a class='btn' href='/admin/reports'>Intelligence</a><a class='btn' href='/admin/feedback'>Feedback</a><a class='btn' href='/admin/lida-brain'>Lida Brain</a></div></div>
+<div class='note'><b>Quality gate:</b> candidates never enter training automatically. Train rows must be human-reviewed. Evaluation rows must be human-reviewed Gold examples and are excluded from SFT export.</div>
+<div class='card'><h2>Actions</h2><form method='post' action='/admin/api/training/build' style='display:inline'><button class='goldbtn' type='submit'>Refresh candidate queue</button></form><form method='post' action='/admin/api/training/build-eval' style='display:inline'><button type='submit'>Rebuild holdout evaluation set</button></form><a class='btn' href='/admin/api/training/export-jsonl'>Download human-reviewed TRAIN JSONL</a><a class='btn' href='/admin/api/training/export-jsonl?status=candidate'>Download raw candidate review JSONL</a><a class='btn' href='/admin/api/training/eval-jsonl'>Download holdout EVAL JSONL</a><a class='btn' href='/admin/api/training/summary'>Summary JSON</a></div>
 <div class='card'><h2>Model readiness</h2><div class='grid'>{ready_html}</div></div>
 <div class='card'><h2>Training counts</h2><div class='grid'>{count_html}</div></div>
-<div class='card'><h2>Review training candidates</h2>{latest_html}</div>
+<div class='card'><h2>Review queue</h2>{latest_html}</div>
 </div></body></html>
 """
 
 
-def update_training_status(example_id, status, gold=False, notes=""):
-    user = get_current_user()
+@app.route("/admin/api/training/<int:example_id>/review", methods=["POST"])
+def admin_training_review(example_id):
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
+
+    action = (request.form.get("action") or "approve").strip().lower()
+    verdict = (request.form.get("verdict") or "unknown").strip().lower()
+    score = clamp_int(request.form.get("score"))
+    category = clean_training_category(request.form.get("category"))
+    evidence_level = (request.form.get("evidence_level") or "unverified").strip().lower()
+    confidence = clamp_int(request.form.get("confidence"))
+    split = (request.form.get("split") or "train").strip().lower()
+    notes = (request.form.get("notes") or "").strip()[:500]
+
+    validation_error = validate_training_review(verdict, score, evidence_level, split, confidence, action)
+    if validation_error:
+        return Response(validation_error, status=400, mimetype="text/plain")
+
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE training_examples
-                SET status=%s, gold=%s, reviewed_at=NOW(), reviewed_by=%s, review_notes=%s, updated_at=NOW()
-                WHERE id=%s
-                """,
-                (status, bool(gold), user.get("id") if user else None, notes, int(example_id))
-            )
+            if action in {"reject", "candidate"}:
+                status = "rejected" if action == "reject" else "candidate"
+                cur.execute(
+                    """
+                    UPDATE training_examples
+                    SET status=%s, gold=FALSE, reviewed_at=NOW(), reviewed_by=%s,
+                        review_notes=%s, updated_at=NOW()
+                    WHERE id=%s
+                    """,
+                    (status, admin_user.get("id"), notes, int(example_id))
+                )
+            else:
+                cur.execute("SELECT extracted_indicators, evidence_json, suggested_verdict, suggested_score FROM training_examples WHERE id=%s", (int(example_id),))
+                row = cur.fetchone()
+                if not row:
+                    return Response("Training example not found.", status=404, mimetype="text/plain")
+                indicators = safe_json_loads(row.get("extracted_indicators"), {})
+                evidence = safe_json_loads(row.get("evidence_json"), [])
+                summary = f"Human-reviewed LidaShield label: {verdict}. Evidence level: {evidence_level}."
+                target = build_training_target(verdict, score, category, summary, evidence, indicators, evidence_level, confidence)
+                status = "gold" if action == "gold" else "approved"
+                is_gold = action == "gold"
+                cur.execute(
+                    """
+                    UPDATE training_examples
+                    SET label_verdict=%s, label_score=%s, label_category=%s,
+                        evidence_level=%s, review_confidence=%s, label_source='human_review',
+                        split=%s, target_json=%s, status=%s, gold=%s,
+                        reviewed_at=NOW(), reviewed_by=%s, review_notes=%s, updated_at=NOW()
+                    WHERE id=%s
+                    """,
+                    (
+                        verdict, score, category, evidence_level, confidence, split,
+                        json.dumps(target, ensure_ascii=False), status, bool(is_gold),
+                        admin_user.get("id"), notes, int(example_id)
+                    )
+                )
     return redirect("/admin/training-data")
 
 
+# Compatibility routes: reject/candidate remain useful. Approval now requires an explicit truth review.
 @app.route("/admin/api/training/<int:example_id>/approve", methods=["POST"])
 def admin_training_approve(example_id):
     admin_user, admin_error = require_admin()
     if admin_error:
         return admin_error
-    return update_training_status(example_id, "approved", False, "Approved for future Lida SFT training.")
+    return Response("Training Data Lab v2 requires an explicit truth verdict. Use the review form.", status=400, mimetype="text/plain")
 
 
 @app.route("/admin/api/training/<int:example_id>/gold", methods=["POST"])
@@ -4174,7 +4396,7 @@ def admin_training_gold(example_id):
     admin_user, admin_error = require_admin()
     if admin_error:
         return admin_error
-    return update_training_status(example_id, "gold", True, "Gold-standard example for future Lida training/evaluation.")
+    return Response("Training Data Lab v2 requires an explicit truth verdict and evidence level. Use the review form.", status=400, mimetype="text/plain")
 
 
 @app.route("/admin/api/training/<int:example_id>/reject", methods=["POST"])
@@ -4182,7 +4404,10 @@ def admin_training_reject(example_id):
     admin_user, admin_error = require_admin()
     if admin_error:
         return admin_error
-    return update_training_status(example_id, "rejected", False, "Rejected from training data.")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE training_examples SET status='rejected', gold=FALSE, reviewed_at=NOW(), reviewed_by=%s, updated_at=NOW() WHERE id=%s", (admin_user.get("id"), int(example_id)))
+    return redirect("/admin/training-data")
 
 
 @app.route("/admin/api/training/<int:example_id>/candidate", methods=["POST"])
@@ -4190,7 +4415,10 @@ def admin_training_candidate(example_id):
     admin_user, admin_error = require_admin()
     if admin_error:
         return admin_error
-    return update_training_status(example_id, "candidate", False, "Returned to candidate review.")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE training_examples SET status='candidate', gold=FALSE, updated_at=NOW() WHERE id=%s", (int(example_id),))
+    return redirect("/admin/training-data")
 
 
 @app.route("/admin/api/training/build", methods=["POST"])
@@ -4209,13 +4437,18 @@ def admin_build_eval_cases():
         return admin_error
     with get_db() as conn:
         with conn.cursor() as cur:
+            # Rebuild from the current explicit holdout selection. Historical run results remain intact.
+            cur.execute("DELETE FROM lida_eval_cases")
             cur.execute(
                 """
                 SELECT id, input_type, input_text, label_verdict, label_score, label_category, evidence_json
                 FROM training_examples
-                WHERE status IN ('approved','gold') OR gold = TRUE
-                ORDER BY CASE WHEN gold = TRUE OR status='gold' THEN 0 ELSE 1 END, id DESC
-                LIMIT 300
+                WHERE label_source='human_review'
+                  AND split='eval'
+                  AND (status='gold' OR gold=TRUE)
+                  AND label_verdict IN ('safe','unknown','suspicious','dangerous')
+                ORDER BY id ASC
+                LIMIT 1000
                 """
             )
             rows = cur.fetchall()
@@ -4225,19 +4458,12 @@ def admin_build_eval_cases():
                     INSERT INTO lida_eval_cases
                     (training_example_id, input_type, input_text, expected_verdict, expected_score, expected_category, evidence_json, notes)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON CONFLICT (training_example_id) DO UPDATE SET
-                        input_type=EXCLUDED.input_type,
-                        input_text=EXCLUDED.input_text,
-                        expected_verdict=EXCLUDED.expected_verdict,
-                        expected_score=EXCLUDED.expected_score,
-                        expected_category=EXCLUDED.expected_category,
-                        evidence_json=EXCLUDED.evidence_json
                     """,
                     (
                         row.get("id"), row.get("input_type") or "message", row.get("input_text") or "",
-                        row.get("label_verdict") or "unknown", int(row.get("label_score") or 0),
+                        row.get("label_verdict") or "unknown", clamp_int(row.get("label_score")),
                         row.get("label_category") or "general", row.get("evidence_json") or "[]",
-                        "Built from approved/gold training examples."
+                        "Independent human-reviewed Gold holdout. Excluded from SFT training export."
                     )
                 )
     return redirect("/admin/training-data")
@@ -4250,15 +4476,21 @@ def admin_training_summary():
         return admin_error
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, label_verdict, COUNT(*) AS count FROM training_examples GROUP BY status, label_verdict ORDER BY status, count DESC")
+            cur.execute("SELECT status, COALESCE(NULLIF(label_verdict,'unreviewed'), suggested_verdict, 'unreviewed') AS verdict, COUNT(*) AS count FROM training_examples GROUP BY status, COALESCE(NULLIF(label_verdict,'unreviewed'), suggested_verdict, 'unreviewed') ORDER BY status, count DESC")
             counts = cur.fetchall()
             cur.execute("SELECT COUNT(*) AS count FROM analyst_observations")
             observations = cur.fetchone().get("count")
             cur.execute("SELECT COUNT(*) AS count FROM scam_reports")
             reports = cur.fetchone().get("count")
-            cur.execute("SELECT COUNT(*) AS count FROM feedback_requests")
-            feedback = cur.fetchone().get("count")
-    return jsonify({"ok": True, "readiness": training_readiness_summary(), "counts": counts, "source_rows": {"analyst_observations": observations, "scam_reports": reports, "feedback_requests": feedback}})
+            cur.execute("SELECT COUNT(*) AS count FROM feedback_requests WHERE request_type IN ('wrong_flag','missed_scam')")
+            correction_feedback = cur.fetchone().get("count")
+    return jsonify({
+        "ok": True,
+        "training_policy": "Only human-reviewed train rows are exported for SFT. Only human-reviewed Gold eval rows enter the holdout set.",
+        "readiness": training_readiness_summary(),
+        "counts": counts,
+        "source_rows": {"analyst_observations": observations, "scam_reports": reports, "correction_feedback": correction_feedback}
+    })
 
 
 @app.route("/admin/api/training/export-jsonl")
@@ -4267,25 +4499,37 @@ def admin_export_training_jsonl():
     if admin_error:
         return admin_error
     status = (request.args.get("status") or "approved").lower().strip()
-    allowed = {"approved", "gold", "candidate", "all"}
-    if status not in allowed:
-        status = "approved"
-    if status == "approved":
-        where = "WHERE status IN ('approved','gold') OR gold = TRUE"
-    elif status == "gold":
-        where = "WHERE status = 'gold' OR gold = TRUE"
-    elif status == "candidate":
-        where = "WHERE status = 'candidate'"
-    else:
-        where = "WHERE status <> 'rejected'"
+
     rows = []
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT * FROM training_examples {where} ORDER BY id ASC LIMIT 10000")
+            if status == "candidate":
+                cur.execute("SELECT * FROM training_examples WHERE status='candidate' ORDER BY id ASC LIMIT 10000")
+                rows = cur.fetchall()
+                body = "\n".join(json.dumps(candidate_jsonl_record(r), ensure_ascii=False) for r in rows) + ("\n" if rows else "")
+                cur.execute("INSERT INTO training_exports (export_type, example_count, notes) VALUES ('candidate_review_jsonl', %s, %s)", (len(rows), "Raw candidate review export; not valid SFT truth data."))
+                return Response(body, mimetype="application/jsonl", headers={"Content-Disposition": "attachment; filename=lida_candidates_for_review.jsonl"})
+
+            # Default/gold exports can contain TRAIN split only. Eval is never mixed into SFT.
+            if status == "gold":
+                cur.execute(
+                    """SELECT * FROM training_examples
+                       WHERE label_source='human_review' AND split='train' AND (status='gold' OR gold=TRUE)
+                         AND label_verdict IN ('safe','unknown','suspicious','dangerous')
+                       ORDER BY id ASC LIMIT 10000"""
+                )
+            else:
+                cur.execute(
+                    """SELECT * FROM training_examples
+                       WHERE label_source='human_review' AND split='train' AND status IN ('approved','gold')
+                         AND label_verdict IN ('safe','unknown','suspicious','dangerous')
+                       ORDER BY id ASC LIMIT 10000"""
+                )
             rows = cur.fetchall()
-            cur.execute("INSERT INTO training_exports (export_type, example_count, notes) VALUES ('sft_jsonl', %s, %s)", (len(rows), f"Admin JSONL export status={status} for future Lida fine-tuning"))
+            cur.execute("INSERT INTO training_exports (export_type, example_count, notes) VALUES ('sft_jsonl_v2', %s, %s)", (len(rows), f"Human-reviewed TRAIN export status={status}; eval holdout excluded."))
+
     body = "\n".join(json.dumps(sft_jsonl_record(r), ensure_ascii=False) for r in rows) + ("\n" if rows else "")
-    filename = f"lida_training_{status}_sft.jsonl"
+    filename = "lida_v2_gold_train_sft.jsonl" if status == "gold" else "lida_v2_human_train_sft.jsonl"
     return Response(body, mimetype="application/jsonl", headers={"Content-Disposition": f"attachment; filename={filename}"})
 
 
@@ -4294,13 +4538,12 @@ def admin_export_eval_jsonl():
     admin_user, admin_error = require_admin()
     if admin_error:
         return admin_error
-    rows = []
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM lida_eval_cases ORDER BY id ASC LIMIT 5000")
             rows = cur.fetchall()
     body = "\n".join(json.dumps(eval_jsonl_record(r), ensure_ascii=False) for r in rows) + ("\n" if rows else "")
-    return Response(body, mimetype="application/jsonl", headers={"Content-Disposition": "attachment; filename=lida_eval_cases.jsonl"})
+    return Response(body, mimetype="application/jsonl", headers={"Content-Disposition": "attachment; filename=lida_v2_holdout_eval.jsonl"})
 
 
 # ============================================================
@@ -4313,21 +4556,28 @@ def verdict_family(verdict):
         return "dangerous"
     if v in ("suspicious", "high_risk", "warning"):
         return "suspicious"
+    if v in ("safe", "legitimate", "benign"):
+        return "safe"
     return "unknown"
 
 
 def lida_eval_pass(expected_verdict, predicted_verdict, expected_score, predicted_score):
+    """Strict holdout comparison: severity mistakes count as mistakes, including safe vs unknown."""
     exp = verdict_family(expected_verdict)
     pred = verdict_family(predicted_verdict)
-    expected_score = int(expected_score or 0)
-    predicted_score = int(predicted_score or 0)
+    expected_score = clamp_int(expected_score)
+    predicted_score = clamp_int(predicted_score)
     delta = abs(expected_score - predicted_score)
 
+    if exp != pred:
+        return False
     if exp == "dangerous":
-        return pred == "dangerous" and delta <= 30
+        return delta <= 25 and predicted_score >= 65
     if exp == "suspicious":
-        return pred in ("suspicious", "dangerous") and delta <= 30
-    return pred == "unknown" and predicted_score < 65
+        return delta <= 25 and 45 <= predicted_score < 95
+    if exp == "safe":
+        return delta <= 20 and predicted_score <= 20
+    return delta <= 25 and predicted_score < 65
 
 
 def run_lida_baseline_evaluation(limit=200):
@@ -4425,11 +4675,13 @@ def admin_lida_eval_summary():
             runs = cur.fetchall()
             cur.execute("SELECT COUNT(*) AS count FROM lida_eval_cases")
             cases = cur.fetchone().get("count")
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status IN ('approved','gold') OR gold = TRUE")
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND status IN ('approved','gold')")
             approved = cur.fetchone().get("count")
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE gold = TRUE OR status = 'gold'")
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND (gold = TRUE OR status = 'gold')")
             gold = cur.fetchone().get("count")
-    return jsonify({"ok": True, "eval_cases": cases, "approved_examples": approved, "gold_examples": gold, "recent_runs": runs})
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='eval' AND (gold = TRUE OR status = 'gold')")
+            eval_gold = cur.fetchone().get("count")
+    return jsonify({"ok": True, "eval_cases": cases, "human_train_examples": approved, "gold_train_examples": gold, "gold_eval_examples": eval_gold, "recent_runs": runs})
 
 
 @app.route("/api/lida/analyze", methods=["POST"])
@@ -4482,10 +4734,12 @@ def admin_lida_brain_page():
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status='candidate'")
             counts["candidate"] = cur.fetchone().get("count")
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE status IN ('approved','gold') OR gold=TRUE")
-            counts["approved"] = cur.fetchone().get("count")
-            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE gold=TRUE OR status='gold'")
-            counts["gold"] = cur.fetchone().get("count")
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND status IN ('approved','gold')")
+            counts["human_train"] = cur.fetchone().get("count")
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='train' AND (gold=TRUE OR status='gold')")
+            counts["gold_train"] = cur.fetchone().get("count")
+            cur.execute("SELECT COUNT(*) AS count FROM training_examples WHERE label_source='human_review' AND split='eval' AND (gold=TRUE OR status='gold')")
+            counts["gold_eval"] = cur.fetchone().get("count")
             cur.execute("SELECT COUNT(*) AS count FROM lida_eval_cases")
             counts["eval_cases"] = cur.fetchone().get("count")
             cur.execute("SELECT * FROM lida_eval_runs ORDER BY created_at DESC LIMIT 8")
@@ -4520,8 +4774,8 @@ def admin_lida_brain_page():
 <!doctype html><html><head><title>Lida Brain Console</title><meta name='viewport' content='width=device-width,initial-scale=1'>
 <style>
 body{{margin:0;background:#050816;color:#f8fafc;font-family:Inter,Arial,sans-serif;font-size:18px}}.wrap{{max-width:1700px;margin:0 auto;padding:56px 64px}}h1{{font-size:60px;margin:0 0 10px;font-family:Georgia,serif}}h2{{font-size:34px}}a{{color:#ffd34d}}.btn,button{{display:inline-block;border:1px solid #38445c;border-radius:18px;padding:14px 20px;text-decoration:none;color:#fff;background:#121827;font-weight:900;margin:6px;cursor:pointer}}.goldbtn{{background:#f8b633!important;color:#050816!important;border-color:#f8b633!important}}.top{{display:flex;justify-content:space-between;gap:24px;align-items:flex-start}}.card,.item,.stat{{background:#111827;border:1px solid #293244;border-radius:24px;padding:24px;margin:18px 0}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}}.stat b{{display:block;font-size:42px}}.muted,.stat span{{color:#9fb0ca}}.note{{background:#211b10;border:1px solid #8a650e;border-radius:24px;padding:22px;color:#ffe895;margin:22px 0}}pre{{white-space:pre-wrap;background:#070b14;border:1px solid #273044;border-radius:16px;padding:14px;color:#e5e7eb}}
-</style></head><body><div class='wrap'><div class='top'><div><h1>Lida Brain Console</h1><div class='muted'>This is the gate between LidaShield data and the future open-source Lida model. We do not train blind. We build data, approve gold examples, create eval cases, then measure the baseline.</div></div><div><a class='btn' href='/dashboard'>Dashboard</a><a class='btn' href='/admin/training-data'>Training Lab</a><a class='btn' href='/admin/reports'>Intelligence</a></div></div>
-<div class='note'><b>Rule:</b> no model is deployed unless it beats the current database-backed Lida analyst on the evaluation set. The AI must improve reliability, not replace evidence.</div>
+</style></head><body><div class='wrap'><div class='top'><div><h1>Lida Brain Console</h1><div class='muted'>This is the gate between LidaShield data and the future open-source Lida model. We do not train blind. We collect candidates, assign human truth labels, keep a separate Gold holdout set, then measure the baseline.</div></div><div><a class='btn' href='/dashboard'>Dashboard</a><a class='btn' href='/admin/training-data'>Training Lab</a><a class='btn' href='/admin/reports'>Intelligence</a></div></div>
+<div class='note'><b>Rule:</b> no model is deployed unless it beats the current database-backed Lida analyst on an independent human-reviewed Gold evaluation set. Eval examples never enter the training export.</div>
 <div class='card'><h2>Actions</h2><form method='post' action='/admin/api/training/build' style='display:inline'><button>Build training candidates</button></form><form method='post' action='/admin/api/training/build-eval' style='display:inline'><button>Build eval set</button></form><form method='post' action='/admin/api/lida/evaluate-baseline' style='display:inline'><button class='goldbtn'>Run baseline evaluation</button></form><a class='btn' href='/admin/api/training/export-jsonl'>Approved SFT JSONL</a><a class='btn' href='/admin/api/training/eval-jsonl'>Eval JSONL</a><a class='btn' href='/admin/api/lida/eval-summary'>Eval summary JSON</a></div>
 <div class='card'><h2>Training data counts</h2><div class='grid'>{count_html}</div></div>
 <div class='card'><h2>Model readiness</h2><div class='grid'>{ready_html}</div></div>
