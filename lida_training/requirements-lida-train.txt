@@ -1,11 +1,12 @@
-torch
-transformers>=4.45.0
-datasets>=2.20.0
-accelerate>=0.34.0
-peft>=0.12.0
-trl>=0.11.0
-bitsandbytes>=0.43.0
-safetensors>=0.4.5
-psycopg[binary]>=3.2.0
-python-dotenv>=1.0.1
-scikit-learn>=1.5.0
+# Lida v2 training stack. Pin versions so Colab does not silently change the trainer underneath us.
+# Colab already provides torch; keeping it unpinned avoids unnecessary multi-GB reinstalls.
+transformers==4.49.0
+datasets==3.2.0
+accelerate==1.2.1
+peft==0.14.0
+trl==0.15.2
+bitsandbytes==0.45.2
+safetensors==0.5.2
+psycopg[binary]==3.2.4
+python-dotenv==1.0.1
+scikit-learn==1.6.1
