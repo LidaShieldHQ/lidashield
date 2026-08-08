@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
+from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for, Response
 from authlib.integrations.flask_client import OAuth
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
@@ -61,27 +61,27 @@ RATE_LIMIT_RULES = {
     "/create-checkout-session": (8, 60),
     "/billing/portal": (12, 60),
     "/api/feedback": (8, 60),
+    "/api/lida/analyze": (20, 60),
 }
 
 @app.errorhandler(Exception)
 def handle_unexpected_error(error):
-    code = 500
-
+    # Keep useful HTTP errors, but never expose internal exception text,
+    # stack details, database errors, keys, or configuration internals to users.
     if isinstance(error, HTTPException):
         code = error.code or 500
-        details = error.description
         name = error.name
+        details = error.description
     else:
-        details = str(error)
+        code = 500
         name = "Server error"
+        details = "An unexpected server error occurred."
 
     app.logger.exception("Unhandled server error")
 
     return jsonify({
         "error": name,
-        "details": details,
-        "type": type(error).__name__,
-        "path": request.path
+        "details": details
     }), code
 
 VT_URL = "https://www.virustotal.com/api/v3"
@@ -787,6 +787,7 @@ def is_same_origin_post_allowed():
         "/create-checkout-session",
         "/billing/portal",
         "/api/feedback",
+        "/api/lida/analyze",
     )
 
     if not (request.path in protected_paths or request.path.startswith("/admin/api/")):
@@ -817,7 +818,17 @@ def add_security_headers(response):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
-    response.headers.setdefault("Cache-Control", "no-store" if request.path.startswith(("/dashboard", "/admin")) else "public, max-age=300")
+
+    # Never let browsers/CDNs publicly cache account, scan, billing, auth, or admin data.
+    private_paths = (
+        "/dashboard", "/admin", "/api/", "/scan", "/report", "/check-message",
+        "/create-checkout-session", "/billing/portal", "/login", "/logout", "/auth/"
+    )
+    if request.path.startswith(private_paths):
+        response.headers["Cache-Control"] = "private, no-store, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    else:
+        response.headers.setdefault("Cache-Control", "public, max-age=300")
     return response
 
 
@@ -1176,7 +1187,10 @@ def triage_report_signal(raw_url="", message="", user_id=None):
                     cur.execute(
                         """
                         SELECT COUNT(*) AS total_reports,
-                               COUNT(DISTINCT COALESCE(user_id, -id)) AS distinct_reporters
+                               (
+                                   COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)
+                                   + CASE WHEN COUNT(*) FILTER (WHERE user_id IS NULL) > 0 THEN 1 ELSE 0 END
+                               ) AS distinct_reporters
                         FROM scam_reports
                         WHERE normalized_url = %s
                         """,
@@ -1730,14 +1744,25 @@ def health():
 # Auth routes
 # ============================================================
 
+def safe_local_redirect_path(value, fallback="/dashboard"):
+    """Allow only local absolute paths such as /dashboard; reject //evil.com and full URLs."""
+    if not value or not isinstance(value, str):
+        return fallback
+    value = value.strip()
+    parsed = urlparse(value)
+    if not value.startswith("/") or value.startswith("//") or parsed.scheme or parsed.netloc:
+        return fallback
+    return value
+
+
 @app.route("/login")
 def login():
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         return "Google OAuth is not configured. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Render.", 500
 
     next_url = request.args.get("next")
-    if next_url and next_url.startswith("/"):
-        session["next_url"] = next_url
+    if next_url:
+        session["next_url"] = safe_local_redirect_path(next_url)
 
     redirect_uri = url_for("auth_callback", _external=True)
     return oauth.google.authorize_redirect(redirect_uri)
@@ -1777,7 +1802,7 @@ def auth_callback():
             user = cur.fetchone()
 
     session["user_id"] = user["id"]
-    next_url = session.pop("next_url", "/dashboard")
+    next_url = safe_local_redirect_path(session.pop("next_url", "/dashboard"))
     return redirect(next_url)
 
 
@@ -4055,9 +4080,9 @@ def training_readiness_summary():
 
 @app.route("/admin/training-data")
 def admin_training_data_page():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
 
     counts = []
     latest = []
@@ -4138,50 +4163,50 @@ def update_training_status(example_id, status, gold=False, notes=""):
 
 @app.route("/admin/api/training/<int:example_id>/approve", methods=["POST"])
 def admin_training_approve(example_id):
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     return update_training_status(example_id, "approved", False, "Approved for future Lida SFT training.")
 
 
 @app.route("/admin/api/training/<int:example_id>/gold", methods=["POST"])
 def admin_training_gold(example_id):
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     return update_training_status(example_id, "gold", True, "Gold-standard example for future Lida training/evaluation.")
 
 
 @app.route("/admin/api/training/<int:example_id>/reject", methods=["POST"])
 def admin_training_reject(example_id):
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     return update_training_status(example_id, "rejected", False, "Rejected from training data.")
 
 
 @app.route("/admin/api/training/<int:example_id>/candidate", methods=["POST"])
 def admin_training_candidate(example_id):
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     return update_training_status(example_id, "candidate", False, "Returned to candidate review.")
 
 
 @app.route("/admin/api/training/build", methods=["POST"])
 def admin_build_training_data():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     rebuild_training_candidates(limit=1000)
     return redirect("/admin/training-data")
 
 
 @app.route("/admin/api/training/build-eval", methods=["POST"])
 def admin_build_eval_cases():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -4220,9 +4245,9 @@ def admin_build_eval_cases():
 
 @app.route("/admin/api/training/summary")
 def admin_training_summary():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT status, label_verdict, COUNT(*) AS count FROM training_examples GROUP BY status, label_verdict ORDER BY status, count DESC")
@@ -4238,9 +4263,9 @@ def admin_training_summary():
 
 @app.route("/admin/api/training/export-jsonl")
 def admin_export_training_jsonl():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     status = (request.args.get("status") or "approved").lower().strip()
     allowed = {"approved", "gold", "candidate", "all"}
     if status not in allowed:
@@ -4266,9 +4291,9 @@ def admin_export_training_jsonl():
 
 @app.route("/admin/api/training/eval-jsonl")
 def admin_export_eval_jsonl():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     rows = []
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -4382,18 +4407,18 @@ def run_lida_baseline_evaluation(limit=200):
 
 @app.route("/admin/api/lida/evaluate-baseline", methods=["POST"])
 def admin_lida_evaluate_baseline():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     result = run_lida_baseline_evaluation(limit=300)
     return redirect("/admin/lida-brain")
 
 
 @app.route("/admin/api/lida/eval-summary")
 def admin_lida_eval_summary():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM lida_eval_runs ORDER BY created_at DESC LIMIT 10")
@@ -4421,26 +4446,33 @@ def api_lida_analyze():
     user = get_current_user()
     analysis = analyze_scam_message(text)
     save_message_check(user["id"] if user else None, text, analysis)
+
+    plan = user.get("plan", "free") if user else "guest"
+    paid_plan = plan in ("shield", "pro")
+    evidence = analysis.get("evidence", [])
+
     return jsonify({
         "ok": True,
         "product": "LidaShield",
         "assistant": "Lida",
         "analysis_mode": "database_backed_lida_api_v12",
         "input": text,
+        "plan": plan,
         "verdict": analysis.get("verdict"),
         "score": analysis.get("score"),
         "summary": analysis.get("analyst_summary"),
         "indicators": analysis.get("extracted_indicators"),
-        "evidence": analysis.get("evidence"),
+        "evidence": evidence if paid_plan else evidence[:2],
+        "advanced_locked": bool(not paid_plan and len(evidence) > 2),
         "recommended_action": "Do not enter OTPs, passwords, bank details, card details, or payment info unless you independently verify through the official app or official website."
     })
 
 
 @app.route("/admin/lida-brain")
 def admin_lida_brain_page():
-    admin_check = require_admin()
-    if admin_check:
-        return admin_check
+    admin_user, admin_error = require_admin()
+    if admin_error:
+        return admin_error
 
     readiness = training_readiness_summary()
     runs = []
