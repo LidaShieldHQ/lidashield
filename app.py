@@ -18,6 +18,14 @@ import json
 import hashlib
 import html
 
+from lida_hybrid import (
+    HYBRID_SYSTEM_PROMPT,
+    apply_hybrid_safety_gate,
+    build_evidence_packet_from_analysis,
+    build_evidence_packet_from_review_record,
+    model_prompt_from_packet,
+)
+
 # ============================================================
 # LidaShield v1
 # Flask + Postgres + Google OAuth + Stripe + Own Scam Database
@@ -43,6 +51,7 @@ STRIPE_PRICE_PRO = os.environ.get("STRIPE_PRICE_PRO", "")
 APP_URL = os.environ.get("APP_URL", "http://localhost:5000").rstrip("/")
 FLASK_SECRET_KEY = os.environ.get("FLASK_SECRET_KEY", "change-this-secret-key")
 ADMIN_EMAILS = os.environ.get("ADMIN_EMAILS", "")
+LIDA_HYBRID_ENFORCE = os.environ.get("LIDA_HYBRID_ENFORCE", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 app.secret_key = FLASK_SECRET_KEY
 app.config.update(
@@ -962,6 +971,10 @@ def ensure_db():
         extracted_indicators TEXT,
         evidence_json TEXT,
         analyst_summary TEXT,
+        hybrid_shadow_verdict TEXT,
+        hybrid_shadow_score INT DEFAULT 0,
+        hybrid_evidence_level TEXT DEFAULT 'unverified',
+        hybrid_gate_json TEXT,
         created_at TIMESTAMP DEFAULT NOW()
     );
     
@@ -1002,6 +1015,7 @@ def ensure_db():
         expected_score INT DEFAULT 0,
         expected_category TEXT DEFAULT 'general',
         evidence_json TEXT,
+        evidence_level TEXT DEFAULT 'unverified',
         notes TEXT,
         created_at TIMESTAMP DEFAULT NOW(),
         UNIQUE(training_example_id)
@@ -1062,6 +1076,11 @@ def ensure_db():
             cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS evidence_level TEXT DEFAULT 'unverified'")
             cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS label_source TEXT DEFAULT 'unreviewed'")
             cur.execute("ALTER TABLE training_examples ADD COLUMN IF NOT EXISTS review_confidence INT DEFAULT 0")
+            cur.execute("ALTER TABLE lida_eval_cases ADD COLUMN IF NOT EXISTS evidence_level TEXT DEFAULT 'unverified'")
+            cur.execute("ALTER TABLE analyst_observations ADD COLUMN IF NOT EXISTS hybrid_shadow_verdict TEXT")
+            cur.execute("ALTER TABLE analyst_observations ADD COLUMN IF NOT EXISTS hybrid_shadow_score INT DEFAULT 0")
+            cur.execute("ALTER TABLE analyst_observations ADD COLUMN IF NOT EXISTS hybrid_evidence_level TEXT DEFAULT 'unverified'")
+            cur.execute("ALTER TABLE analyst_observations ADD COLUMN IF NOT EXISTS hybrid_gate_json TEXT")
 
             # Quarantine any pre-v2 approvals because the old workflow could approve the analyst's
             # own suggestion as ground truth. Preserve the suggestion, but require a fresh human review.
@@ -2212,7 +2231,7 @@ def contains_any(text, terms):
     return [term for term in terms if term in text_lower]
 
 
-def analyze_scam_message(message):
+def _analyze_scam_message_legacy(message):
     """
     LidaShield AI Analyst Core v1.
     Database/graph-backed message analysis. Wording signals are treated as supporting evidence, not the main truth source.
@@ -2365,7 +2384,56 @@ def analyze_scam_message(message):
         "evidence": evidence_sorted[:20],
         "analyst_summary": analyst_summary,
         "signal_count": max(0, len(evidence_sorted)),
-        "analysis_mode": "database_backed_ai_analyst_core"
+        "behavior_score": behavior_score,
+        "database_score": max_database_score,
+        "verified_danger": bool(verified_danger),
+        "analysis_mode": "database_backed_ai_analyst_core_legacy"
+    }
+
+
+def analyze_scam_message(message, model_advice=None):
+    """Lida Hybrid Intelligence Architecture v1.
+
+    Facts/provenance are deterministic. The model may advise on semantic risk,
+    but the hard gate constrains the verdict. Hybrid v1 ships in SHADOW mode by
+    default so the current public checker behavior is preserved until the hybrid
+    model passes the Gold holdout. Set LIDA_HYBRID_ENFORCE=true only after that gate.
+    """
+    baseline = _analyze_scam_message_legacy(message)
+    packet = build_evidence_packet_from_analysis(message, baseline)
+    gated = apply_hybrid_safety_gate(packet, model_advice=model_advice)
+
+    use_hybrid = bool(LIDA_HYBRID_ENFORCE)
+    if use_hybrid:
+        reasons = list(gated.get("reasoning") or []) or list(baseline.get("reasons") or [])
+        final_verdict = gated.get("verdict") or "unknown"
+        final_score = int(gated.get("score") or 0)
+        final_summary = gated.get("summary") or baseline.get("analyst_summary") or ""
+        final_evidence = gated.get("evidence") or baseline.get("evidence", [])
+        mode = "lida_hybrid_enforced_v1"
+    else:
+        reasons = list(baseline.get("reasons") or [])
+        final_verdict = baseline.get("verdict") or "unknown"
+        final_score = int(baseline.get("score") or 0)
+        final_summary = baseline.get("analyst_summary") or ""
+        final_evidence = baseline.get("evidence", [])
+        mode = "lida_hybrid_shadow_v1"
+
+    return {
+        **baseline,
+        "verdict": final_verdict,
+        "score": final_score,
+        "reasons": reasons[:10],
+        "extracted_urls": baseline.get("extracted_urls", []),
+        "extracted_indicators": baseline.get("extracted_indicators", {}),
+        "database_hits": baseline.get("database_hits", []),
+        "evidence": final_evidence,
+        "analyst_summary": final_summary,
+        "hybrid_shadow_verdict": gated.get("verdict") or "unknown",
+        "hybrid_shadow_score": int(gated.get("score") or 0),
+        "hybrid_evidence_level": gated.get("evidence_level") or "unverified",
+        "hybrid_gate": gated.get("gate") or {},
+        "analysis_mode": mode,
     }
 
 
@@ -2393,8 +2461,9 @@ def save_message_check(user_id, message, analysis):
             cur.execute(
                 """
                 INSERT INTO analyst_observations
-                (user_id, input_type, input_text, verdict, score, extracted_indicators, evidence_json, analyst_summary)
-                VALUES (%s, 'message', %s, %s, %s, %s, %s, %s)
+                (user_id, input_type, input_text, verdict, score, extracted_indicators, evidence_json, analyst_summary,
+                 hybrid_shadow_verdict, hybrid_shadow_score, hybrid_evidence_level, hybrid_gate_json)
+                VALUES (%s, 'message', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     user_id,
@@ -2403,7 +2472,11 @@ def save_message_check(user_id, message, analysis):
                     analysis.get("score", 0),
                     json.dumps(analysis.get("extracted_indicators", {})),
                     json.dumps(analysis.get("evidence", [])),
-                    analysis.get("analyst_summary", "")
+                    analysis.get("analyst_summary", ""),
+                    analysis.get("hybrid_shadow_verdict"),
+                    analysis.get("hybrid_shadow_score", 0),
+                    analysis.get("hybrid_evidence_level", "unverified"),
+                    json.dumps(analysis.get("hybrid_gate", {}), ensure_ascii=False),
                 )
             )
 
@@ -3960,38 +4033,51 @@ def build_training_target(verdict, score, category, summary, evidence, indicator
 
 
 def sft_jsonl_record(example):
-    """Export one HUMAN-REVIEWED training example in the model's chat format."""
+    """Export one HUMAN-REVIEWED example for the hybrid reasoning model.
+
+    The model receives deterministic indicators/evidence as read-only input and
+    learns only judgment/explanation fields. It is never trained to manufacture
+    factual indicators or evidence provenance.
+    """
     indicators = safe_json_loads(example.get("extracted_indicators"), {})
     evidence = safe_json_loads(example.get("evidence_json"), [])
     target = safe_json_loads(example.get("target_json"), {})
-    system = (
-        "You are Lida, LidaShield's scam-intelligence AI analyst. "
-        "Use verified LidaShield evidence first, corroborated relationships second, and wording signals only as supporting evidence. "
-        "Unknown is not safe. Do not invent database matches, sources, relationships, or certainty. "
-        "Return evidence-backed analysis and preserve the distinction between safe, unknown, suspicious, and dangerous."
+    evidence_level = target.get("evidence_level") or example.get("evidence_level") or "unverified"
+
+    packet = build_evidence_packet_from_review_record(
+        example.get("input_text") or "",
+        indicators,
+        evidence,
+        evidence_level=evidence_level,
     )
-    user_prompt = {
-        "input_type": example.get("input_type") or "message",
-        "input_text": example.get("input_text") or "",
-        "extracted_indicators": indicators,
-        "available_evidence": evidence,
-    }
+
     assistant_target = {
-        "verdict": target.get("verdict") or example.get("label_verdict") or "unknown",
-        "score": clamp_int(target.get("score", example.get("label_score", 0))),
+        "advisory_verdict": target.get("verdict") or example.get("label_verdict") or "unknown",
         "confidence": clamp_int(target.get("confidence", example.get("review_confidence", 0))),
-        "evidence_level": target.get("evidence_level") or example.get("evidence_level") or "unverified",
         "category": target.get("category") or example.get("label_category") or "general",
-        "summary": target.get("summary") or "Evidence-backed LidaShield analysis.",
-        "evidence": target.get("evidence") or evidence,
-        "recommended_action": target.get("action") or "Verify risky requests through an official channel before acting."
+        "summary": target.get("summary") or "Evidence-backed LidaShield assessment.",
+        "reasoning": [
+            str(item.get("detail"))[:500]
+            for item in evidence[:5]
+            if isinstance(item, dict) and item.get("detail")
+        ],
+        "recommended_actions": [
+            "Verify unexpected requests through the official app, website, or official contact channel.",
+            "Do not share OTPs, passwords, card details, or make unusual payments based only on an unsolicited message."
+        ]
     }
+
     return {
         "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
+            {"role": "system", "content": HYBRID_SYSTEM_PROMPT},
+            {"role": "user", "content": model_prompt_from_packet(packet)},
             {"role": "assistant", "content": json.dumps(assistant_target, ensure_ascii=False)}
-        ]
+        ],
+        "metadata": {
+            "architecture": "lida_hybrid_v1",
+            "training_example_id": example.get("id"),
+            "label_source": "human_review"
+        }
     }
 
 
@@ -4016,15 +4102,23 @@ def candidate_jsonl_record(example):
 
 
 def eval_jsonl_record(row):
+    evidence = safe_json_loads(row.get("evidence_json"), [])
+    # Eval rows are human-reviewed Gold cases. We intentionally do not pass the
+    # expected verdict into the packet; it stays only in the expected target.
+    packet = build_evidence_packet_from_review_record(
+        row.get("input_text") or "",
+        {},
+        evidence,
+        evidence_level=row.get("evidence_level") or "unverified",
+    )
     return {
-        "input_type": row.get("input_type") or "message",
-        "input_text": row.get("input_text") or "",
+        "architecture": "lida_hybrid_v1",
+        "packet": packet,
         "expected": {
             "verdict": row.get("expected_verdict") or "unknown",
             "score": clamp_int(row.get("expected_score")),
             "category": row.get("expected_category") or "general",
         },
-        "evidence": safe_json_loads(row.get("evidence_json"), []),
         "notes": row.get("notes") or ""
     }
 
@@ -4441,7 +4535,7 @@ def admin_build_eval_cases():
             cur.execute("DELETE FROM lida_eval_cases")
             cur.execute(
                 """
-                SELECT id, input_type, input_text, label_verdict, label_score, label_category, evidence_json
+                SELECT id, input_type, input_text, label_verdict, label_score, label_category, evidence_json, evidence_level
                 FROM training_examples
                 WHERE label_source='human_review'
                   AND split='eval'
@@ -4456,13 +4550,14 @@ def admin_build_eval_cases():
                 cur.execute(
                     """
                     INSERT INTO lida_eval_cases
-                    (training_example_id, input_type, input_text, expected_verdict, expected_score, expected_category, evidence_json, notes)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                    (training_example_id, input_type, input_text, expected_verdict, expected_score, expected_category, evidence_json, evidence_level, notes)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     """,
                     (
                         row.get("id"), row.get("input_type") or "message", row.get("input_text") or "",
                         row.get("label_verdict") or "unknown", clamp_int(row.get("label_score")),
                         row.get("label_category") or "general", row.get("evidence_json") or "[]",
+                        row.get("evidence_level") or "unverified",
                         "Independent human-reviewed Gold holdout. Excluded from SFT training export."
                     )
                 )
@@ -4707,7 +4802,7 @@ def api_lida_analyze():
         "ok": True,
         "product": "LidaShield",
         "assistant": "Lida",
-        "analysis_mode": "database_backed_lida_api_v12",
+        "analysis_mode": analysis.get("analysis_mode") or "lida_hybrid_shadow_v1",
         "input": text,
         "plan": plan,
         "verdict": analysis.get("verdict"),
