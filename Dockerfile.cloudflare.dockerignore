@@ -1,0 +1,9 @@
+*
+!Dockerfile.cloudflare
+!requirements.txt
+!app.py
+!index.html
+!lida_hybrid.py
+!static/
+!static/lidashield-icon.png
+!static/lidashield-logo.png

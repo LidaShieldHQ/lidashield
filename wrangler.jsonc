@@ -1,0 +1,27 @@
+{
+  "name": "lidashield-production",
+  "main": "cloudflare/worker.mjs",
+  "compatibility_date": "2026-12-07",
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "DEPLOYMENT_TIER": "production"
+  },
+  "containers": [
+    {
+      "class_name": "LidaShieldContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": { "dockerfile": "./Dockerfile.cloudflare" }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "LIDASHIELD_CONTAINER", "class_name": "LidaShieldContainer" }
+    ]
+  },
+  "exports": {
+    "LidaShieldContainer": { "type": "durable-object", "storage": "sqlite" }
+  }
+}
