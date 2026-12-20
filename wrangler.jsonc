@@ -1,5 +1,5 @@
 {
-  "name": "lidashield-production",
+  "name": "lidashield",
   "main": "cloudflare/worker.mjs",
   "compatibility_date": "2026-12-07",
   "workers_dev": false,
