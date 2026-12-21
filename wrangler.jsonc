@@ -9,6 +9,7 @@
   },
   "containers": [
     {
+      "name": "lidashield-production-lidashieldcontainer",
       "class_name": "LidaShieldContainer",
       "scheduling_policy": "durable_object",
       "images": {
