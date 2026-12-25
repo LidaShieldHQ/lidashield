@@ -97,11 +97,7 @@ VT_URL = "https://www.virustotal.com/api/v3"
 
 stripe.api_key = STRIPE_SECRET_KEY
 
-PLAN_LIMITS = {
-    "free": 50,
-    "shield": 500,
-    "pro": 1000000
-}
+
 
 # -----------------------------
 # Google OAuth
@@ -1430,61 +1426,6 @@ def require_admin():
     return user, None
 
 
-def get_plan_limit(plan):
-    return PLAN_LIMITS.get(plan or "free", PLAN_LIMITS["free"])
-
-
-def increment_usage_and_check_lock(user):
-    """
-    The user can still see the main verdict after the free limit.
-    Details become locked after limit.
-    """
-
-    if not user:
-        today = str(date.today())
-
-        if session.get("anon_scan_date") != today:
-            session["anon_scan_date"] = today
-            session["anon_scans_used"] = 0
-
-        session["anon_scans_used"] = session.get("anon_scans_used", 0) + 1
-        scans_used = session["anon_scans_used"]
-        scan_limit = 25
-
-        return {
-            "locked": scans_used > scan_limit,
-            "scans_used": scans_used,
-            "scan_limit": scan_limit,
-            "plan": "guest"
-        }
-
-    plan = user.get("plan", "free")
-    scan_limit = get_plan_limit(plan)
-
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO usage_limits (user_id, scan_date, scans_used)
-                VALUES (%s, CURRENT_DATE, 1)
-                ON CONFLICT (user_id, scan_date)
-                DO UPDATE SET scans_used = usage_limits.scans_used + 1
-                RETURNING scans_used
-                """,
-                (user["id"],)
-            )
-            row = cur.fetchone()
-
-    scans_used = row["scans_used"]
-
-    return {
-        "locked": scans_used > scan_limit and plan != "pro",
-        "scans_used": scans_used,
-        "scan_limit": scan_limit,
-        "plan": plan
-    }
-
-
 def calculate_verdict(malicious, suspicious):
     if malicious == 0 and suspicious == 0:
         return "safe"
@@ -1926,7 +1867,6 @@ def api_dashboard():
         return jsonify({"error": "Please sign in first."}), 401
 
     plan = user.get("plan", "free")
-    scan_limit = get_plan_limit(plan)
 
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -2024,7 +1964,7 @@ def api_dashboard():
         },
         "usage": {
             "scans_used_today": scans_used_today,
-            "scan_limit": scan_limit
+            "scan_limit": None
         },
         "total_scans": total_scans,
         "recent_scans": recent_scans,
@@ -2059,7 +1999,6 @@ def scan():
         return jsonify({"error": str(e)}), 400
 
     user = get_current_user()
-    usage = increment_usage_and_check_lock(user)
 
     # 1. Check LidaShield own database first
     known = lookup_own_database(normalized_url)
@@ -2084,8 +2023,7 @@ def scan():
         save_scan_history(user["id"] if user else None, raw_url, normalized_url, result)
 
         return jsonify({
-            **result,
-            **usage
+            **result
         })
 
     # 2. Check LidaShield intelligence layer.
@@ -2115,8 +2053,7 @@ def scan():
         save_scan_history(user["id"] if user else None, raw_url, normalized_url, result)
 
         return jsonify({
-            **result,
-            **usage
+            **result
         })
 
     if intelligence and intelligence.get("source") == "lidashield_watchlist":
@@ -2146,8 +2083,7 @@ def scan():
     save_scan_history(user["id"] if user else None, raw_url, normalized_url, result)
 
     return jsonify({
-        **result,
-        **usage
+        **result
     })
 
 
@@ -4883,6 +4819,9 @@ body{{margin:0;background:#050816;color:#f8fafc;font-family:Inter,Arial,sans-ser
 # ============================================================
 # Run locally
 # ============================================================
+
+from web_pages import init_pages
+init_pages(app, get_current_user)
 
 if __name__ == "__main__":
     print("\nLidaShield running locally at http://localhost:5000\n")
