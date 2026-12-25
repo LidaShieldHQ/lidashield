@@ -7,3 +7,7 @@
 !static/
 !static/lidashield-icon.png
 !static/lidashield-logo.png
+!web_pages.py
+!static/site.css
+!static/site.js
+!static/stars.js
