@@ -1,0 +1,108 @@
+:root{
+  --bg:#03030a;
+  --bg2:#070711;
+  --card:rgba(255,255,255,.045);
+  --card2:rgba(255,255,255,.075);
+  --gold:#f0a830;
+  --gold2:#ffd27a;
+  --gold3:rgba(240,168,48,.22);
+  --text:#f4efe6;
+  --muted:#8c8376;
+  --muted2:#5c554d;
+  --border:rgba(240,168,48,.18);
+  --red:#ff5c68;
+  --green:#54d483;
+  --orange:#f0a830;
+  --blue:#78a6ff;
+  --shadow:0 30px 80px rgba(0,0,0,.45);
+  --transition:cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+*{
+  box-sizing:border-box;
+  margin:0;
+  padding:0;
+}
+
+html{
+  scroll-behavior:smooth;
+}
+
+body{
+  min-height:100vh;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(240,168,48,.08), transparent 26%),
+    radial-gradient(circle at 80% 10%, rgba(255,255,255,.05), transparent 20%),
+    radial-gradient(circle at 50% 100%, rgba(240,168,48,.08), transparent 30%),
+    var(--bg);
+  color:var(--text);
+  font-family:Inter, system-ui, sans-serif;
+  overflow-x:hidden;
+}
+
+body::before{
+  content:"";
+  position:fixed;
+  inset:0;
+  background-image:
+    linear-gradient(rgba(255,255,255,.018) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.018) 1px, transparent 1px);
+  background-size:42px 42px;
+  mask-image:linear-gradient(to bottom, black, transparent 85%);
+  pointer-events:none;
+  z-index:0;
+}
+
+body::after{
+  content:"";
+  position:fixed;
+  inset:0;
+  background:
+    radial-gradient(circle, rgba(255,208,122,.09) 1px, transparent 1px);
+  background-size:120px 120px;
+  opacity:.42;
+  pointer-events:none;
+  z-index:0;
+}
+
+/* 3D Starfield */
+.starfield-3d{
+  position:fixed;
+  inset:0;
+  pointer-events:none;
+  z-index:0;
+  perspective:1000px;
+  overflow:hidden;
+}
+
+.stars-container{
+  width:100%;
+  height:100%;
+  transform-style:preserve-3d;
+  position:relative;
+  will-change:transform;
+}
+
+.star-3d{
+  position:absolute;
+  width:2px;
+  height:2px;
+  background:var(--gold);
+  border-radius:50%;
+  box-shadow:0 0 4px rgba(240,168,48,.9);
+  transform-style:preserve-3d;
+}
+
+.page{
+  position:relative;
+  z-index:1;
+}
+
+
+*{box-sizing:border-box}body{margin:0;color:#f4efe3;font:16px/1.65 system-ui,sans-serif;overflow-x:hidden}
+.page{max-width:1080px;margin:auto;padding:0 22px}h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.15}h1{font-size:clamp(2.2rem,6vw,4rem);max-width:17ch;margin:72px 0 18px}
+a{color:#f0c15a}nav,footer{display:flex;flex-wrap:wrap;gap:18px;padding:22px 0;border-bottom:1px solid #f0a83040}nav a,footer a{text-decoration:none}nav b{margin-right:auto;font:1.3rem Georgia,serif}
+footer{border:0;border-top:1px solid #f0a83040;margin-top:80px}.row{border-top:1px solid #f0a83033;padding:18px 0;max-width:70ch}
+.btn{display:inline-block;background:#f0b23e;color:#000;border:0;padding:12px 22px;font:600 1rem system-ui;cursor:pointer;text-decoration:none}.btn:disabled{opacity:.5;cursor:default}
+input,select,textarea{width:100%;max-width:620px;display:block;margin:10px 0;padding:13px;background:#000c;color:inherit;border:1px solid #f0a83066;font:inherit}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{padding:11px;border-bottom:1px solid #f0a83033;text-align:left}
