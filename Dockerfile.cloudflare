@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py index.html lida_hybrid.py ./
+COPY app.py index.html lida_hybrid.py web_pages.py ./
 COPY static/ ./static/
 
 RUN useradd --system --no-create-home lidashield
