@@ -170,3 +170,4 @@ h1{text-wrap:balance}
 .gl{-webkit-mask:linear-gradient(110deg,#0000 35%,#000 50%,#0000 65%) 0 0/90px 100%;mask:linear-gradient(110deg,#0000 35%,#000 50%,#0000 65%) 0 0/90px 100%;animation:glint 1.3s linear infinite}
 @keyframes glint{to{-webkit-mask-position:90px 0;mask-position:90px 0}}
 @media(max-width:760px){.bird{width:148px;height:190px}}
+#mute.hint::after{content:"Click anywhere for sound";position:absolute;right:56px;white-space:nowrap;padding:6px 12px;border-radius:99px;background:#0c0b12ee;border:1px solid #f0a83070;font:600 .8rem Inter,sans-serif;pointer-events:none}
