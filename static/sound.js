@@ -91,6 +91,13 @@ bars.forEach(b=>{const g=document.createElement('span');g.className='glide';b.pr
  b.addEventListener('pointerleave',()=>glide(b));b.addEventListener('focusout',()=>glide(b));
  requestAnimationFrame(()=>requestAnimationFrame(()=>g.classList.add('go')))});
 mark();document.fonts?.ready.then(mark);addEventListener('resize',mark);
+// top menu slides down on arrival; bottom menu slides up each time you scroll to it
+if(!matchMedia('(prefers-reduced-motion:reduce)').matches){
+ const slide=(el,y,delay=0)=>el?.animate([{transform:`translateY(${y}px)`,opacity:0},{transform:'none',opacity:1}],{duration:900,delay,easing:'cubic-bezier(.22,1,.36,1)',fill:'backwards'});
+ slide(document.querySelector('nav .brand'),-30);slide(document.querySelector('nav .bar'),-30,120);
+ const foot=document.querySelector('footer');
+ new IntersectionObserver(([e])=>{if(e.isIntersecting){slide(foot.querySelector('.fb'),34);slide(foot.querySelector('.bar'),34,120)}},{threshold:.2}).observe(foot);
+}
 if(ctx)ctx.onstatechange=paint;
 paint();start();
 })();
