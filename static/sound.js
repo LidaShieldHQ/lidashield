@@ -2,7 +2,7 @@
 const get=(s,k)=>{try{return s.getItem(k)}catch{return null}},put=(s,k,v)=>{try{s.setItem(k,v)}catch{}};
 // BG: site ambience (never restarts between pages). EAGLE: only for eagle hover and loading.
 const BG=.18,EAGLE=2.2,why=new Set(),buf={},$id=i=>document.getElementById(i),btn=$id('mute'),loader=$id('loader');
-let muted=get(localStorage,'ls-muted')==='1',ctx,mix,dry,send,eg,eSend,bg,eagle,hideT,stopT,siteCode;
+let muted=get(localStorage,'ls-muted')==='1',ctx,mix,dry,send,eg,eSend,bg,eagle,hideT,stopT,siteCode,clickVerb;
 const to=(p,v,t=.2,d=0)=>{const n=ctx.currentTime;p.cancelScheduledValues(n);p.setValueAtTime(p.value,n);p.setTargetAtTime(v,n+d,t)};
 try{
  ctx=new (window.AudioContext||window.webkitAudioContext)();
@@ -11,6 +11,10 @@ try{
  const len=ctx.sampleRate*1.8,ir=ctx.createBuffer(2,len,ctx.sampleRate);
  for(let c=0;c<2;c++){const d=ir.getChannelData(c);for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,3)*.25}
  const verb=ctx.createConvolver(),wet=gain(.45);verb.buffer=ir;verb.connect(wet).connect(ctx.destination);
+ // short reverb so each click rings out softly (0.9 s)
+ const cl=ctx.sampleRate*.9|0,cir=ctx.createBuffer(2,cl,ctx.sampleRate);
+ for(let c=0;c<2;c++){const d=cir.getChannelData(c);for(let i=0;i<cl;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/cl,3)}
+ clickVerb=ctx.createConvolver();clickVerb.buffer=cir;clickVerb.connect(gain(.7)).connect(dry);
  mix.connect(dry).connect(ctx.destination);mix.connect(send).connect(verb);eg.connect(mix);eg.connect(eSend).connect(verb);
  const track=(file,out)=>{const a=new Audio('/static/'+file);a.loop=true;ctx.createMediaElementSource(a).connect(out);return a};
  const bgOut=gain(BG);bg=new Audio('/static/LidaShield_Ambience.mp3');bg.loop=true;ctx.createMediaElementSource(bg).connect(bgOut).connect(mix);
@@ -20,7 +24,7 @@ try{
 }catch{ctx=null}
 function paint(){btn.classList.toggle('off',muted);btn.classList.toggle('hint',!muted&&!!ctx&&ctx.state!=='running');btn.setAttribute('aria-pressed',muted);btn.title=btn.ariaLabel=muted?'Turn sound on':'Mute sound'}
 function start(){if(!ctx||muted)return;ctx.resume();if(bg.paused)bg.play().catch(()=>{});if(why.size&&eagle.paused)swell()}
-function play(k){if(!ctx||muted||!buf[k])return;const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=buf[k];g.gain.value=1.5;s.connect(g).connect(mix);s.start()}
+function play(k){if(!ctx||muted||!buf[k])return;const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=buf[k];g.gain.value=1.5;s.connect(g).connect(mix);g.connect(clickVerb);s.start()}
 function swell(name,on){
  if(name){on?why.add(name):why.delete(name)}
  if(name==='eagle')document.querySelector('.bird')?.classList.toggle('shine',on);
@@ -58,7 +62,7 @@ async function go(url,push){
   if(push)history.pushState(null,'',url);
   current=location.pathname;swell('eagle',false);
   document.title=d.title;document.body.dataset.p=d.body.dataset.p;
-  document.querySelector('main').replaceWith(m);document.querySelector('nav').replaceWith(d.querySelector('nav'));
+  document.querySelector('main').replaceWith(m);mark();
   scrollTo(0,0);new Function(siteCode)();
  }catch{location.href=url}
  finally{clearTimeout(t);loading(false)}
@@ -73,6 +77,20 @@ addEventListener('click',e=>{
 });
 addEventListener('pagehide',()=>bg&&put(sessionStorage,'ls-time',bg.currentTime));
 addEventListener('pageshow',e=>{if(e.persisted){loading(false);start()}});
+// joined menu bars: the highlight glides to what you point at, then back to the current page
+const bars=[...document.querySelectorAll('.bar')];
+function glide(bar,a=bar.querySelector('a.on')){
+ const g=bar.querySelector('.glide');bar.querySelectorAll('a').forEach(x=>x.classList.toggle('lit',x===a));
+ if(!a){g.style.opacity=0;return}
+ Object.assign(g.style,{left:a.offsetLeft+'px',top:a.offsetTop+'px',width:a.offsetWidth+'px',height:a.offsetHeight+'px',opacity:1});
+}
+function mark(){bars.forEach(b=>{b.querySelectorAll('a').forEach(a=>a.classList.toggle('on',a.pathname===location.pathname));glide(b)})}
+bars.forEach(b=>{const g=document.createElement('span');g.className='glide';b.prepend(g);b.classList.add('js');
+ const over=e=>{const a=e.target.closest('a');if(a)glide(b,a)};
+ b.addEventListener('pointerover',over);b.addEventListener('focusin',over);
+ b.addEventListener('pointerleave',()=>glide(b));b.addEventListener('focusout',()=>glide(b));
+ requestAnimationFrame(()=>requestAnimationFrame(()=>g.classList.add('go')))});
+mark();document.fonts?.ready.then(mark);addEventListener('resize',mark);
 if(ctx)ctx.onstatechange=paint;
 paint();start();
 })();
