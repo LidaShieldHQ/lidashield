@@ -11,10 +11,10 @@ try{
  const len=ctx.sampleRate*1.8,ir=ctx.createBuffer(2,len,ctx.sampleRate);
  for(let c=0;c<2;c++){const d=ir.getChannelData(c);for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,3)*.25}
  const verb=ctx.createConvolver(),wet=gain(.45);verb.buffer=ir;verb.connect(wet).connect(ctx.destination);
- // short reverb so each click rings out softly (0.9 s)
- const cl=ctx.sampleRate*.9|0,cir=ctx.createBuffer(2,cl,ctx.sampleRate);
- for(let c=0;c<2;c++){const d=cir.getChannelData(c);for(let i=0;i<cl;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/cl,3)}
- clickVerb=ctx.createConvolver();clickVerb.buffer=cir;clickVerb.connect(gain(.7)).connect(dry);
+ // click reverb: a warm 1.4 s tail at a set level (no auto-normalising, which made it almost silent)
+ const cn=ctx.sampleRate*1.4|0,cir=ctx.createBuffer(2,cn,ctx.sampleRate);
+ for(let c=0;c<2;c++){const d=cir.getChannelData(c);let y=0;for(let i=0;i<cn;i++){y+=.35*(Math.random()*2-1-y);d[i]=y*Math.exp(-6*i/cn)}}
+ clickVerb=ctx.createConvolver();clickVerb.normalize=false;clickVerb.buffer=cir;clickVerb.connect(gain(.0178)).connect(dry);
  mix.connect(dry).connect(ctx.destination);mix.connect(send).connect(verb);eg.connect(mix);eg.connect(eSend).connect(verb);
  const track=(file,out)=>{const a=new Audio('/static/'+file);a.loop=true;ctx.createMediaElementSource(a).connect(out);return a};
  const bgOut=gain(BG);bg=new Audio('/static/LidaShield_Ambience.mp3');bg.loop=true;ctx.createMediaElementSource(bg).connect(bgOut).connect(mix);
@@ -24,7 +24,7 @@ try{
 }catch{ctx=null}
 function paint(){btn.classList.toggle('off',muted);btn.classList.toggle('hint',!muted&&!!ctx&&ctx.state!=='running');btn.setAttribute('aria-pressed',muted);btn.title=btn.ariaLabel=muted?'Turn sound on':'Mute sound'}
 function start(){if(!ctx||muted)return;ctx.resume();if(bg.paused)bg.play().catch(()=>{});if(why.size&&eagle.paused)swell()}
-function play(k){if(!ctx||muted||!buf[k])return;const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=buf[k];g.gain.value=1.5;s.connect(g).connect(mix);g.connect(clickVerb);s.start()}
+function play(k){if(!ctx||muted||!buf[k])return;const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=buf[k];const end=ctx.currentTime+s.buffer.duration;const v=k==='next'?.42:1;g.gain.value=v;g.gain.setValueAtTime(v,end-.08);g.gain.linearRampToValueAtTime(0,end);s.connect(g).connect(mix);g.connect(clickVerb);s.start()}
 function swell(name,on){
  if(name){on?why.add(name):why.delete(name)}
  if(name==='eagle')document.querySelector('.bird')?.classList.toggle('shine',on);
