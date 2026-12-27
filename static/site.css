@@ -171,3 +171,25 @@ h1{text-wrap:balance}
 @keyframes glint{to{-webkit-mask-position:90px 0;mask-position:90px 0}}
 @media(max-width:760px){.bird{width:148px;height:190px}}
 #mute.hint::after{content:"Click anywhere for sound";position:absolute;right:56px;white-space:nowrap;padding:6px 12px;border-radius:99px;background:#0c0b12ee;border:1px solid #f0a83070;font:600 .8rem Inter,sans-serif;pointer-events:none}
+
+/* wordmark: same Times-style lettering and yellow as the logo */
+.wm{color:#fd0}nav a.brand,.fb{font-family:Tinos,"Times New Roman",serif;font-weight:400}p .wm{font:inherit}
+/* flat buttons; hover draws a second line, like the double-line L */
+.btn,.btn:not(:disabled):hover{background:#ffbd59;color:#181000;border:1px solid #ffbd59;border-radius:8px;box-shadow:none;transform:none}
+.btn::after{display:none}.btn.alt,.btn.alt:not(:disabled):hover{background:transparent;color:#ffbd59;box-shadow:none}
+.btn:not(:disabled):hover{outline:1px solid #ffbd59;outline-offset:3px}
+form#scan{box-shadow:none;border-radius:12px}.price.best{box-shadow:none}
+
+/* one joined bar with a gliding highlight */
+.bar{position:relative;display:flex;padding:4px;border:1px solid #ffbd5955;border-radius:99px;background:#100e17e6}
+footer .bar{margin-left:auto}
+.bar a,nav .bar a,footer .bar a{position:relative;z-index:1;text-decoration:none;color:#e9e2d0;background:none;border-radius:99px;padding:8px 17px;font:1.08rem Tinos,"Times New Roman",serif;text-align:center;transition:color .3s}
+footer .bar a{font-size:.95rem;padding:6px 14px}
+.bar a.on,nav .bar a.on{background:#ffbd59;color:#181000}
+.bar.js a.on,nav .bar.js a.on{background:none;color:#e9e2d0}
+.bar a.lit,nav .bar.js a.lit,footer .bar.js a.lit{color:#181000}
+.glide{position:absolute;border-radius:99px;background:#ffbd59;opacity:0;pointer-events:none}
+.glide.go{transition:left .42s cubic-bezier(.22,1,.36,1),top .42s cubic-bezier(.22,1,.36,1),width .42s cubic-bezier(.22,1,.36,1),opacity .25s}
+@media(max-width:760px){nav a.brand{width:100%}nav .bar,footer .bar{display:grid;grid-template-columns:repeat(3,1fr);width:100%;border-radius:20px}nav .bar a,footer .bar a{font-size:.9rem;padding:7px 2px}}
+@media(prefers-reduced-motion:reduce){.glide.go{transition:none}}
+footer{padding-bottom:calc(84px + env(safe-area-inset-bottom,0px))}
