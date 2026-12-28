@@ -1,0 +1,48 @@
+name: Intelligence staging import
+
+# Manual only. Do not add a "schedule" trigger until staging has been reviewed.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Download and validate only (no database)"
+        type: boolean
+        default: true
+      allow_large_removal:
+        description: "Accept a snapshot that removes over 20% of entries"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intelligence-staging-import
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-intel.txt
+      - name: Write the database CA certificate
+        env:
+          CA_CERT: ${{ vars.INTEL_DATABASE_CA_CERT }}
+        run: printf '%s\n' "$CA_CERT" > "$RUNNER_TEMP/db-ca.crt"
+      - name: Run import
+        env:
+          INTEL_DATABASE_URL: ${{ secrets.INTEL_DATABASE_URL }}
+          INTEL_DATABASE_CA_FILE: ${{ runner.temp }}/db-ca.crt
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_LARGE_REMOVAL: ${{ inputs.allow_large_removal }}
+        run: |
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          if [ "$ALLOW_LARGE_REMOVAL" = "true" ]; then args+=(--allow-large-removal); fi
+          python -m intelligence.import_feed "${args[@]}"
