@@ -1,1 +1,6 @@
-
+psycopg[binary]==3.3.4
+requests==2.32.3
+idna==3.20
+# Deliberately unpinned within 1.x so each run gets the current Public Suffix List.
+publicsuffixlist>=1.1.2.20261224,<2
+pytest>=8,<10
